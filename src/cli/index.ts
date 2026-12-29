@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import chalk from 'chalk';
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
-import { join, extname } from 'node:path';
-import { scan, scanDirectory, parseHtml, parseMarkdown, scanUrl } from '../core/scanner.js';
+import { dirname, join, extname } from 'node:path';
+import { scan, scanDirectory, parseHtml, parseMarkdown, scanUrl, fetchUrlResource } from '../core/scanner.js';
 import { audit } from '../core/audit.js';
 import { parseSiteReport, summarizeSite } from '../core/site-metrics.js';
 import { parseScanReport, renderVisualReport } from '../core/visual-report.js';
@@ -14,6 +14,7 @@ import { detectAvailableCLIs, scoreWithAllAvailable } from '../core/external-sco
 import { mergeScores } from '../core/merger.js';
 import { auditPath } from '../core/static-audit.js';
 import { resolveTarget, runInteractive, shouldLaunchInteractive } from './interactive.js';
+import { findPreCommitHookPath, parseMinScore } from './hook-path.js';
 import {
   addSeoQuery,
   initializeSeoExperiments,
@@ -37,7 +38,7 @@ const program = new Command();
 program
   .name('geoptimize')
   .description('Deterministic content-readiness lint for websites and documentation')
-  .version('0.11.0');
+  .version('0.13.0');
 
 // ── scan command ───────────────────────────────────────────────────
 
@@ -47,8 +48,15 @@ program
   .option('--json', 'Output raw JSON report')
   .option('--dir', 'Treat target as a local directory instead of a URL')
   .option('--details', 'Include rule evidence and up to 6000 characters of source per page')
+  .option('--fail-under <score>', 'Exit 1 when the deterministic overall score is below this threshold (0-100)', (value: string) => {
+    const score = Number(value);
+    if (value.trim() === '' || !Number.isFinite(score) || score < 0 || score > 100) {
+      throw new InvalidArgumentError('Expected a finite score from 0 to 100.');
+    }
+    return score;
+  })
   .option('--multi-ai', 'Add experimental reviews from available AI CLIs (gemini, copilot)')
-  .action(async (target: string, options: { json?: boolean; dir?: boolean; multiAi?: boolean; details?: boolean }) => {
+  .action(async (target: string, options: { json?: boolean; dir?: boolean; multiAi?: boolean; details?: boolean; failUnder?: number }) => {
     try {
       if (!target || target.trim().length === 0) {
         console.error(chalk.red('Error: Please provide a URL or directory path.'));
@@ -74,6 +82,10 @@ program
           printReport(report);
           printSkillCta();
         }
+      }
+      if (options.failUnder !== undefined && report.overall.total < options.failUnder) {
+        console.error(`Score ${report.overall.total}/100 is below --fail-under ${options.failUnder} (deterministic overall score).`);
+        process.exitCode = 1;
       }
     } catch (err) {
       console.error(chalk.red(`Error: ${(err as Error).message}`));
@@ -527,9 +539,9 @@ hookCmd
   .description('Install pre-commit hook that checks the readiness score')
   .option('--min-score <score>', 'Minimum project readiness score (default: 60)', '60')
   .action(async (options: { minScore: string }) => {
-    const minScore = parseInt(options.minScore, 10);
-    if (isNaN(minScore) || minScore < 0 || minScore > 100) {
-      console.error(chalk.red('Error: --min-score must be 0-100'));
+    const minScore = parseMinScore(options.minScore);
+    if (minScore === null) {
+      console.error(chalk.red('Error: --min-score must be an integer from 0 to 100'));
       process.exit(1);
     }
 
@@ -538,7 +550,7 @@ hookCmd
 MIN_SCORE=${minScore}
 
 # Find staged HTML and MD files
-FILES=$(git diff --cached --name-only --diff-filter=ACM -- '*.html' '*.htm' '*.md' '*.mdx')
+FILES=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR -- '*.html' '*.htm' '*.md' '*.mdx')
 if [ -z "$FILES" ]; then
   exit 0
 fi
@@ -549,20 +561,37 @@ FAILED=0
 OLD_IFS=$IFS
 IFS='
 '
+# Disable pathname expansion so names such as [a].html are not globbed.
+set -f
 for FILE in $FILES; do
   [ -n "$FILE" ] || continue
-  TEMP_FILE=$(mktemp "\${TMPDIR:-/tmp}/geoptimize.XXXXXX") || exit 1
+  TEMP_DIR=$(mktemp -d "\${TMPDIR:-/tmp}/geoptimize.XXXXXX") || exit 1
+  TEMP_FILE="$TEMP_DIR/\${FILE##*/}"
   if ! git show ":$FILE" > "$TEMP_FILE" 2>/dev/null; then
-    rm -f "$TEMP_FILE"
+    rm -rf "$TEMP_DIR"
     echo "[geoptimize] WARN: Could not read staged version of $FILE"
     continue
   fi
-  SCORE=$(npx geoptimize scan "$TEMP_FILE" --json 2>/dev/null | node -e "
-    try { const j=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8')); console.log(j.overall.total); }
-    catch(e) { console.log(-1); }
-  ")
-  rm -f "$TEMP_FILE"
-  if [ "$SCORE" = "-1" ]; then
+  SCAN_STATUS=0
+  npx geoptimize scan "$TEMP_FILE" --json > "$TEMP_DIR/scan.json" 2> "$TEMP_DIR/scan.stderr" || SCAN_STATUS=$?
+  SCORE=$(node -e "
+    try {
+      const j=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
+      const score=j.overall.total;
+      console.log(typeof score === 'number' && Number.isInteger(score) && score >= 0 && score <= 100 ? score : -1);
+    } catch(e) { console.log(-1); }
+  " "$TEMP_DIR/scan.json") || SCORE=-1
+  SCAN_ERROR=$(sed -n '1p' "$TEMP_DIR/scan.stderr")
+  rm -rf "$TEMP_DIR"
+  if [ "$SCAN_STATUS" -ne 0 ] || [ "$SCORE" = "-1" ]; then
+    REASON="invalid or missing score"
+    if [ "$SCAN_STATUS" -ne 0 ]; then
+      REASON="scan exited $SCAN_STATUS"
+    fi
+    if [ -n "$SCAN_ERROR" ]; then
+      REASON="$REASON: $SCAN_ERROR"
+    fi
+    echo "[geoptimize] WARN: Could not score $FILE ($REASON)"
     continue
   fi
   if [ "$SCORE" -lt "$MIN_SCORE" ]; then
@@ -572,6 +601,7 @@ for FILE in $FILES; do
     echo "[geoptimize] PASS: $FILE scored $SCORE/100"
   fi
 done
+set +f
 IFS=$OLD_IFS
 if [ "$FAILED" = "1" ]; then
   echo ""
@@ -581,15 +611,13 @@ fi
 ${HOOK_END_MARKER}
 `;
 
-    const gitDir = await findGitDir();
-    if (!gitDir) {
+    const hookPath = findPreCommitHookPath();
+    if (!hookPath) {
       console.error(chalk.red('Error: Not a git repository. Run this from a project with .git/'));
       process.exit(1);
     }
 
-    const hookPath = join(gitDir, 'hooks', 'pre-commit');
-
-    await mkdir(join(gitDir, 'hooks'), { recursive: true });
+    await mkdir(dirname(hookPath), { recursive: true });
 
     let existing = '';
     try {
@@ -612,13 +640,11 @@ hookCmd
   .command('uninstall')
   .description('Remove geoptimize pre-commit hook')
   .action(async () => {
-    const gitDir = await findGitDir();
-    if (!gitDir) {
+    const hookPath = findPreCommitHookPath();
+    if (!hookPath) {
       console.error(chalk.red('Error: Not a git repository.'));
       process.exit(1);
     }
-
-    const hookPath = join(gitDir, 'hooks', 'pre-commit');
     try {
       const existing = await readFile(hookPath, 'utf-8');
       if (!existing.includes(HOOK_BEGIN_MARKER)) {
@@ -646,19 +672,10 @@ if (shouldLaunchInteractive(process.argv.slice(2), Boolean(process.stdin.isTTY),
     process.exitCode = 1;
   });
 } else {
-  program.parse();
+  await program.parseAsync();
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
-
-async function findGitDir(): Promise<string | null> {
-  const { execSync } = await import('node:child_process');
-  try {
-    return execSync('git rev-parse --git-dir', { encoding: 'utf-8' }).trim();
-  } catch {
-    return null;
-  }
-}
 
 function removeHookBlock(content: string): string {
   const blockPattern = new RegExp(`\\n?${escapeRegExp(HOOK_BEGIN_MARKER)}[\\s\\S]*?${escapeRegExp(HOOK_END_MARKER)}\\n?`, 'g');
@@ -727,14 +744,14 @@ function printReport(report: ScanReport): void {
   console.log('');
 
   // Top issues
-  const allIssues = report.pages.flatMap((p) => p.issues);
+  const allIssues = report.pages.flatMap((p) => p.issues.map(issue => ({ ...issue, url: p.url })));
   const criticalIssues = allIssues.filter((i) => i.severity === 'critical');
   const warningIssues = allIssues.filter((i) => i.severity === 'warning');
 
   if (criticalIssues.length > 0) {
     console.log(chalk.red.bold('  Critical Issues:'));
     for (const issue of criticalIssues.slice(0, 5)) {
-      console.log(`  ${chalk.red('✗')} ${issue.message}`);
+      console.log(`  ${chalk.red('✗')} ${issue.line ? `${issue.url}:${issue.line}: ` : ''}${issue.message}`);
     }
     console.log('');
   }
@@ -742,7 +759,7 @@ function printReport(report: ScanReport): void {
   if (warningIssues.length > 0) {
     console.log(chalk.yellow.bold('  Warnings:'));
     for (const issue of warningIssues.slice(0, 5)) {
-      console.log(`  ${chalk.yellow('!')} ${issue.message}`);
+      console.log(`  ${chalk.yellow('!')} ${issue.line ? `${issue.url}:${issue.line}: ` : ''}${issue.message}`);
     }
     console.log('');
   }
@@ -889,8 +906,9 @@ async function runMultiAiScan(ruleReport: ScanReport, target: string, silent = f
   let html = '';
   if (url) {
     try {
-      const response = await fetch(url);
-      html = await response.text();
+      // Same address policy and per-hop redirect checks as the rule scan.
+      const resource = await fetchUrlResource(url, { render: false });
+      html = resource.html;
     } catch {
       // Fall through with empty html
     }
@@ -960,12 +978,21 @@ function printMultiAiReport(report: MultiAiReport): void {
   }
 
   // Issues and suggestions from rule engine
-  const allIssues = report.pages.flatMap((p) => p.issues);
+  const allIssues = report.pages.flatMap((p) => p.issues.map(issue => ({ ...issue, url: p.url })));
   const criticalIssues = allIssues.filter((i) => i.severity === 'critical');
   if (criticalIssues.length > 0) {
     console.log(chalk.red.bold('  Critical Issues:'));
     for (const issue of criticalIssues.slice(0, 5)) {
-      console.log(`  ${chalk.red('✗')} ${issue.message}`);
+      console.log(`  ${chalk.red('✗')} ${issue.line ? `${issue.url}:${issue.line}: ` : ''}${issue.message}`);
+    }
+    console.log('');
+  }
+
+  const schemaWarnings = allIssues.filter(issue => issue.dimension === 'schema' && issue.severity === 'warning');
+  if (schemaWarnings.length > 0) {
+    console.log(chalk.yellow.bold('  JSON-LD Warnings:'));
+    for (const issue of schemaWarnings.slice(0, 5)) {
+      console.log(`  ${chalk.yellow('!')} ${issue.line ? `${issue.url}:${issue.line}: ` : ''}${issue.message}`);
     }
     console.log('');
   }

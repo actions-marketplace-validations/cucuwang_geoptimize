@@ -10,9 +10,9 @@
 [![CI](https://github.com/cucuwang/geoptimize/actions/workflows/ci.yml/badge.svg)](https://github.com/cucuwang/geoptimize/actions/workflows/ci.yml)
 [![license](https://img.shields.io/npm/l/geoptimize.svg)](https://github.com/cucuwang/geoptimize/blob/main/LICENSE)
 
-**AI crawlers read your pages before humans do. Lint them like code.**
+**Content quality lint for CI. Catch regressions before you publish.**
 
-`geoptimize` is a deterministic content-readiness lint for static websites and documentation. It checks reproducible properties such as document structure, sourced quantitative claims, structured-data hygiene, indexing controls, metadata quality, and repetitive wording — locally, in CI, or pre-commit.
+`geoptimize` runs content lint in CI or pre-commit to catch regressions in documentation and static sites before publication. Its deterministic checks flag document-structure issues, source signals missing from quantitative claims, metadata problems, JSON-LD structural issues, indexing controls such as noindex and canonical, and repetitive wording. Review findings in pull requests, audit built HTML, and choose a project-specific threshold when you are ready to block regressions.
 
 https://github.com/user-attachments/assets/5dafd888-92c9-428b-b372-62864c58059a
 
@@ -23,6 +23,24 @@ https://github.com/user-attachments/assets/5dafd888-92c9-428b-b372-62864c58059a
 [Open the offline example](docs/assets/report-demo.html) · [After improvements](docs/assets/report-demo-after.html)
 
 ![geoptimize terminal demo](docs/assets/demo.gif)
+
+## Who it is for
+
+- Documentation teams that want repeatable content checks in pull requests.
+- Frontend engineers and maintainers of static or documentation sites built with Astro, Docusaurus, VitePress, MkDocs, or similar tools that output HTML.
+- Teams that want CI to flag content regressions and block changes below an accepted project baseline.
+
+After your workflow builds the site into `dist`, add this GitHub Actions step. Review the baseline before enabling blocking mode; `60` is an example threshold, not a universal quality target.
+
+```yaml
+- uses: cucuwang/geoptimize@v0.13.0
+  with:
+    path: dist
+    fail-on-low-score: 'true'
+    min-score: '60'
+```
+
+The Action is advisory by default. See the [CI contract](#ci-contract) for outputs and reproducibility details.
 
 It does **not** predict ranking, indexing, rich results, Google AI Overviews, or citation by ChatGPT, Perplexity, or another AI system. Google states that its AI search features need no special AI text file or schema, and valid structured data does not guarantee a search feature. See [methodology and limitations](docs/methodology.md).
 
@@ -38,21 +56,12 @@ npm install --save-dev geoptimize
 npx geoptimize scan https://example.com
 npx geoptimize scan ./dist --dir
 npx geoptimize scan ./dist --dir --json
+npx geoptimize scan ./dist --dir --fail-under 60 --json
 npx geoptimize audit https://example.com --json
 npx geoptimize audit-site https://example.com --max-pages 20 --json
 ```
 
-Version 0.11.0 adds a guided terminal menu for scanning a target and saving an offline HTML report. See [the interactive CLI guide](docs/interactive-cli.md) for `npm install` and `npx` usage; explicit commands remain available for scripts and non-TTY environments.
-
-For measured Google Search experiments, initialize the separate SEO ledger:
-
-```bash
-geo seo init .
-geo seo add . --keyword "energy management system integration" --page /services/ems/ --priority high
-geo seo status .
-```
-
-The ledger allows one monitoring experiment at a time and preserves fixed query, page, country, device, search type, and date-window evidence. Start its seven-day review period only after the changed page is publicly deployed and read back. The ledger does not affect the readiness score. See [SEO experiment ledger](docs/seo-experiment-ledger.md).
+Version 0.13.0 includes a guided terminal menu for scanning a target and saving an offline HTML report. See [the interactive CLI guide](docs/interactive-cli.md) for `npm install` and `npx` usage; explicit commands remain available for scripts and non-TTY environments.
 
 Example output:
 
@@ -85,6 +94,8 @@ Two often-promoted GEO signals are deliberately excluded from the score:
 - `llms.txt` is an experimental proposal. Generating or publishing it does not add points.
 
 Every rule, its evidence class, and known false-positive boundary is documented in [docs/methodology.md](docs/methodology.md) and exercised by the [versioned public fixture corpus](fixtures/v0.6/rule-corpus.ts).
+
+[Follow the CI content quality tutorial](docs/tutorials/ci-content-quality.md) for a two-page static site, JSON output, build audit failures, and an optional Action threshold.
 
 ## Evidence-backed page audit
 
@@ -185,27 +196,44 @@ also accepts an empty output directory for inspecting readiness and site JSON re
 
 | | geoptimize | Lighthouse-style SEO audits | Hosted GEO platforms |
 | --- | --- | --- | --- |
-| Question it answers | Is this content machine-readable and citable? | Does the page pass classic SEO checks? | Did my AI visibility change this week? |
+| Question it answers | Did this change introduce content-quality issues? | Does the page pass classic SEO checks? | Did my AI visibility change this week? |
 | Deterministic | Yes — versioned rules, fixture-tested | Partially | No — model output varies run to run |
 | Runs where | Local CLI, CI, pre-commit hook, Vite/Next plugins | Browser / DevTools | Vendor cloud |
-| Blocks regressions in CI | Yes, via a stable `--json` contract | Possible with extra wiring | Rarely |
+| Blocks regressions in CI | Yes, with `scan --fail-under` and `audit-build --fail-on-error` | Possible with extra wiring | Rarely |
 | Cost | Free, MIT | Free | Varies by vendor |
 
-Visibility trackers answer "did rankings change?". geoptimize answers the question you can act on in a pull request: "is this page ready?". The two compose rather than compete.
+geoptimize gives teams reproducible content checks they can act on in a pull request. Visibility trackers provide separate measurements of search and AI visibility outcomes.
 
 ## CI contract
 
 `--json` is the stable automation surface. A non-zero threshold is useful only after your team reviews the baseline and accepts the current methodology version.
 
 ```bash
-npx geoptimize scan ./dist --dir --json > geoptimize-report.json
-node -e "const r=require('./geoptimize-report.json'); process.exit(r.overall.total < 60 ? 1 : 0)"
+npx geoptimize scan ./dist --dir --fail-under 60 --json > geoptimize-report.json
 ```
+
+`scan` remains advisory by default. Add `--fail-under <score>` to exit `1` when
+the deterministic overall score is strictly below the selected threshold. Scores
+equal to or above the threshold exit `0`. The threshold accepts finite numbers
+from 0 to 100, including decimals. For directories it applies to the overall
+average, rather than each page. With `--multi-ai`, it uses the deterministic
+`ruleScore`, even when the experimental blend is higher.
+
+The complete report is written to stdout before a threshold failure; its explanation
+is written to stderr, so redirected `--json` stays valid JSON. Invalid options,
+unreadable inputs and scan execution errors exit `1`. A completed scan without
+`--fail-under` exits `0`, including an empty directory (reported with score 0).
+
+JSON-LD findings include the file or URL and the one-based source line of the
+script's opening tag. The existing readiness point calculations are preserved;
+syntax and field-type diagnostics add findings without additional point deductions.
+Use `audit-build ./dist --fail-on-error` alongside a score threshold to block
+malformed JSON-LD and invalid root shapes independently of the score.
 
 The [GitHub Marketplace Action](https://github.com/marketplace/actions/geoptimize-content-readiness-check) is advisory by default. It reports findings without blocking the workflow:
 
 ```yaml
-- uses: cucuwang/geoptimize@v0.11.0
+- uses: cucuwang/geoptimize@v0.13.0
   with:
     path: dist
 ```
@@ -213,7 +241,7 @@ The [GitHub Marketplace Action](https://github.com/marketplace/actions/geoptimiz
 Projects can explicitly choose blocking mode after accepting a baseline:
 
 ```yaml
-- uses: cucuwang/geoptimize@v0.11.0
+- uses: cucuwang/geoptimize@v0.13.0
   with:
     path: dist
     fail-on-low-score: 'true'
@@ -235,7 +263,12 @@ npx geoptimize audit-build ./dist --json
 npx geoptimize audit-build ./dist --base-url https://example.com/ --expect-indexable --fail-on-error --json > audit.json
 ```
 
-Malformed JSON-LD and invalid or multiple canonical declarations produce `FAIL`.
+Malformed JSON-LD, invalid root shapes, and invalid or multiple canonical declarations
+produce `FAIL`. Missing entity `@context`/`@type` and other structural diagnostics
+produce `WARNING`. JSON-LD evidence identifies
+the page, script start line, block number and object/graph path. Graph entities can
+inherit their envelope's context; an envelope containing only graph metadata needs
+no entity type. A type can be a string or a non-empty array of strings.
 HTML `noindex` and `none` are warnings unless `--expect-indexable` is supplied.
 Missing or repeated titles/descriptions and cross-page title/canonical reuse are
 advisory. Shared canonicals can be intentional; they are never automatically rewritten.
@@ -246,7 +279,7 @@ Use `--expect-indexable` only for pages intended for standalone search indexing.
 
 This command reads source HTML without fetching URLs or launching a browser.
 HTTP headers, robots.txt and actual indexing are explicitly unassessed. JSON-LD
-checks cover JSON syntax and root shape; schema semantics and visible-content
+checks cover JSON syntax, root shape, context shape and entity types; schema semantics and visible-content
 consistency require separate validation. Missing JSON-LD is `N/A`.
 
 For a file, `--base-url` is its deployed page URL. For a directory, it is the
@@ -260,6 +293,20 @@ Rules follow the [robots meta specification](https://developers.google.com/searc
 and [canonical URL guidance](https://developers.google.com/search/docs/crawling-indexing/consolidate-duplicate-urls).
 A syntax pass does not establish eligibility under the
 [structured-data policies](https://developers.google.com/search/docs/appearance/structured-data/sd-policies).
+
+## Secondary use: GEO and AI search
+
+Teams working on GEO or AI search can use the same checks to review content structure, source signals, and discovery controls. Search and AI visibility outcomes require separate measurement.
+
+For measured Google Search experiments, initialize the separate SEO ledger:
+
+```bash
+geo seo init .
+geo seo add . --keyword "energy management system integration" --page /services/ems/ --priority high
+geo seo status .
+```
+
+The ledger allows one monitoring experiment at a time and preserves fixed query, page, country, device, search type, and date-window evidence. Start its seven-day review period only after the changed page is publicly deployed and read back. The ledger does not affect the readiness score. See [SEO experiment ledger](docs/seo-experiment-ledger.md).
 
 ## Optional generators
 
@@ -337,13 +384,13 @@ npx skills add cucuwang/geoptimize
 
 ## Project status
 
-Version 0.11.0 adds a guided terminal menu for saving offline HTML reports, updates supported dependencies, and improves public release verification. The readiness score and existing audit contracts remain unchanged. See the [release notes](https://github.com/cucuwang/geoptimize/releases/tag/v0.11.0), [release runbook](docs/release-v0.11.md), and [roadmap](ROADMAP.md).
+Version 0.13.0 rejects non-public addresses in URL scans, including redirect hops and DNS rebinding, and corrects four readiness rules. Scoring is now `readiness-v0.6.2-details-v1`. Older detailed reports remain readable; comparisons across scoring versions report no deltas. See the [release notes](https://github.com/cucuwang/geoptimize/releases/tag/v0.13.0), [release runbook](docs/release-v0.13.md), and [roadmap](ROADMAP.md).
 
 Contributions are welcome. Rule changes require an evidence note and positive/negative fixtures; see [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities through the process in [SECURITY.md](SECURITY.md).
 
 ## Release integrity and security maintenance
 
-The v0.11 release path is documented in [the v0.11 runbook](docs/release-v0.11.md). The v0.10 runbook remains the historical record for the verified v0.10.0 release.
+The v0.13 release path is documented in [the v0.13 runbook](docs/release-v0.13.md). The v0.10 runbook remains the historical record for the verified v0.10.0 release.
 CI validates Node 22/24 tarballs, package contents and CLI/Action contracts; the
 release preparation exports SHA-256 checksums and an SPDX production-dependency SBOM.
 Repository settings and npm authorization remain explicit [maintainer gates](docs/maintainer-security-settings.md).

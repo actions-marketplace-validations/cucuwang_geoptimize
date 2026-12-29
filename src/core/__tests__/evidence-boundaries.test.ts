@@ -109,7 +109,7 @@ describe('public metadata', () => {
     const action = await readFile(join(root, 'action.yml'), 'utf8');
     const compatibilityAction = await readFile(join(root, 'action/action.yml'), 'utf8');
 
-    expect(packageJson.version).toBe('0.11.0');
+    expect(packageJson.version).toBe('0.13.0');
     expect(pluginJson.version).toBe(packageJson.version);
     expect(marketplaceJson.metadata.version).toBe(packageJson.version);
     expect(cli).toContain(`.version('${packageJson.version}')`);
@@ -120,7 +120,7 @@ describe('public metadata', () => {
     expect(compatibilityAction).toContain("default: 'false'");
     expect(pluginJson.commands).toContain('./skills/seo-experiment-ledger/SKILL.md');
     expect(pluginJson.description).toBe(
-      'Content-readiness lint with an evidence-bounded SEO experiment ledger',
+      'Content quality lint for CI and pre-commit in documentation and static sites, with optional SEO experiments',
     );
     expect(marketplaceJson.metadata.description).toBe(pluginJson.description);
     expect(marketplaceJson.plugins[0].description).toContain('SEO experiments');

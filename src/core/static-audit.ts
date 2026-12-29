@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { extractJsonLd, formatJsonLdDiagnostic } from './json-ld.js';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 
@@ -44,7 +45,7 @@ function httpUrl(value: string, base?: string): URL {
 
 /** Audits observed source HTML only; it neither fetches URLs nor changes the readiness score. */
 export function auditHtml(html: string, target: string, options: StaticAuditOptions = {}): StaticPageAudit {
-  const $ = cheerio.load(html);
+  const $ = cheerio.load(html, { sourceCodeLocationInfo: true });
   const checks: StaticAuditCheck[] = [];
   const add = (id: string, status: StaticAuditStatus, evidence: string[], message: string,
     remediation: string | null, validation: string) => {
@@ -52,7 +53,7 @@ export function auditHtml(html: string, target: string, options: StaticAuditOpti
   };
 
   const pageUrl = options.baseUrl ? httpUrl(options.baseUrl).href : undefined;
-  const titles = $('title').map((_, el) => $(el).text().trim()).get();
+  const titles = $('head > title').map((_, el) => $(el).text().trim()).get();
   const titleOk = titles.length === 1 && titles[0].length > 0;
   add('document-title', titleOk ? 'PASS' : 'WARNING', titles,
     titleOk ? 'One non-empty title element found.' : 'Expected one non-empty title element.',
@@ -130,30 +131,18 @@ export function auditHtml(html: string, target: string, options: StaticAuditOpti
     blocksIndexing ? 'Confirm the page policy. Remove noindex/none only if this page should be indexed.' : null,
     'Inspect every robots/googlebot tag after rebuilding, then check deployed headers and Search Console URL Inspection.');
 
-  const blocks = $('script').filter((_, el) =>
-    ($(el).attr('type') || '').trim().toLowerCase() === 'application/ld+json');
-  const jsonEvidence: string[] = [];
-  let invalidJson = false;
-  const isObject = (value: unknown): boolean => value !== null && typeof value === 'object' && !Array.isArray(value);
-  blocks.each((index, el) => {
-    try {
-      const value: unknown = JSON.parse($(el).html() || '');
-      if (!(isObject(value) || (Array.isArray(value) && value.every(isObject)))) {
-        invalidJson = true;
-        jsonEvidence.push(`Block ${index + 1}: expected an object or an array of objects.`);
-      } else {
-        jsonEvidence.push(`Block ${index + 1}: JSON parses with an object or object-array root.`);
-      }
-    } catch {
-      invalidJson = true;
-      jsonEvidence.push(`Block ${index + 1}: malformed JSON.`);
-    }
-  });
-  add('jsonld-syntax', blocks.length === 0 ? 'N/A' : invalidJson ? 'FAIL' : 'PASS', jsonEvidence,
-    blocks.length === 0 ? 'No JSON-LD present; structured data is optional.'
+  const jsonLd = extractJsonLd($);
+  const invalidJson = jsonLd.jsonLdDiagnostics.some(diagnostic => diagnostic.kind === 'syntax' || diagnostic.kind === 'root');
+  const hasDiagnostics = jsonLd.jsonLdDiagnostics.length > 0;
+  const jsonEvidence = hasDiagnostics
+    ? jsonLd.jsonLdDiagnostics.map(formatJsonLdDiagnostic)
+    : [`${jsonLd.jsonLdBlockCount} JSON-LD block(s) passed structural checks.`];
+  add('jsonld-syntax', jsonLd.jsonLdBlockCount === 0 ? 'N/A' : invalidJson ? 'FAIL' : hasDiagnostics ? 'WARNING' : 'PASS', jsonEvidence,
+    jsonLd.jsonLdBlockCount === 0 ? 'No JSON-LD present; structured data is optional.'
       : invalidJson ? 'JSON-LD has a syntax or root-shape error.'
-        : 'JSON syntax and root shape pass. Schema vocabulary, visible-content consistency and rich-result eligibility were not validated.',
-    invalidJson ? 'Fix the reported blocks and validate the appropriate schema against visible page content.' : null,
+        : hasDiagnostics ? 'JSON-LD has structural warnings.'
+        : 'JSON syntax, root shape, context and entity types pass structural checks. Schema vocabulary, visible-content consistency and rich-result eligibility were not validated.',
+    hasDiagnostics ? 'Fix the reported blocks and validate the appropriate schema against visible page content.' : null,
     'Re-run this audit, then use Schema Markup Validator and the applicable search-engine validation tool.');
 
   add('http-indexing', 'N/A', [],
@@ -163,7 +152,39 @@ export function auditHtml(html: string, target: string, options: StaticAuditOpti
   return { target, checks };
 }
 
-function markDuplicates(pages: StaticPageAudit[], sourceId: string, id: string, normalize: (value: string) => string): void {
+/** Resolve language alternates against the observed deployed URL, without fetching. */
+export function hreflangPage(html: string, url: string, normalizeDirectoryIndex = false) {
+  const comparisonUrl = (value: URL): string => {
+    if (normalizeDirectoryIndex) value.pathname = value.pathname.replace(/\/index\.html?$/, '/');
+    return value.href;
+  };
+  const $ = cheerio.load(html);
+  const language = $('html').attr('lang')?.trim().toLowerCase() || '';
+  const alternates = new Map<string, Set<string>>();
+  $('link[hreflang][href]').each((_, el) => {
+    if (!($(el).attr('rel') || '').toLowerCase().split(/\s+/).includes('alternate')) return;
+    const lang = $(el).attr('hreflang')!.trim().toLowerCase();
+    try {
+      const target = httpUrl($(el).attr('href')!.trim(), url);
+      target.hash = '';
+      const key = comparisonUrl(target);
+      const languages = alternates.get(key) ?? new Set<string>();
+      languages.add(lang);
+      alternates.set(key, languages);
+    } catch {
+      // Invalid declarations cannot establish a reciprocal language relationship.
+    }
+  });
+  return { url: comparisonUrl(httpUrl(url)), language, alternates };
+}
+
+export function reciprocalHreflang(left: ReturnType<typeof hreflangPage>, right: ReturnType<typeof hreflangPage>): boolean {
+  return Boolean(left.language && right.language && left.language !== right.language &&
+    left.alternates.get(right.url)?.has(right.language) && right.alternates.get(left.url)?.has(left.language));
+}
+
+function markDuplicates(pages: StaticPageAudit[], sourceId: string, id: string, normalize: (value: string) => string,
+  intentionalPair: (left: StaticPageAudit, right: StaticPageAudit) => boolean = () => false): void {
   const groups = new Map<string, StaticPageAudit[]>();
   for (const page of pages) {
     const check = page.checks.find((item) => item.id === sourceId);
@@ -174,6 +195,7 @@ function markDuplicates(pages: StaticPageAudit[], sourceId: string, id: string, 
   }
   for (const [value, matches] of groups) {
     if (matches.length < 2) continue;
+    if (matches.every((page, index) => matches.slice(index + 1).every((other) => intentionalPair(page, other)))) continue;
     for (const page of matches) {
       page.checks.push({
         id, status: 'WARNING', evidence: [value, ...matches.map((match) => match.target)],
@@ -213,6 +235,7 @@ export async function auditPath(input: string, options: StaticAuditOptions = {})
   await collect(root);
   if (!files.length) throw new Error('No HTML files found to audit.');
   const pages: StaticPageAudit[] = [];
+  const languagePages = new Map<StaticPageAudit, ReturnType<typeof hreflangPage>>();
   for (const file of files.sort()) {
     const info = await lstat(file);
     if (info.isSymbolicLink() || !info.isFile()) throw new Error(`Input changed during audit: ${file}`);
@@ -225,9 +248,14 @@ export async function auditPath(input: string, options: StaticAuditOptions = {})
       const deployedPath = relative(root, file).split(sep).map(encodeURIComponent).join('/');
       baseUrl = new URL(deployedPath, rootUrl).href;
     }
-    pages.push(auditHtml(await readFile(file, 'utf8'), file, { ...options, baseUrl }));
+    const html = await readFile(file, 'utf8');
+    const page = auditHtml(html, file, { ...options, baseUrl });
+    pages.push(page);
+    if (baseUrl) languagePages.set(page, hreflangPage(html, httpUrl(baseUrl).href, rootStat.isDirectory()));
   }
-  markDuplicates(pages, 'document-title', 'duplicate-document-title', (value) => value.replace(/\s+/g, ' ').trim().toLowerCase());
+  markDuplicates(pages, 'document-title', 'duplicate-document-title', (value) => value.replace(/\s+/g, ' ').trim().toLowerCase(),
+    (left, right) => Boolean(languagePages.has(left) && languagePages.has(right) &&
+      reciprocalHreflang(languagePages.get(left)!, languagePages.get(right)!)));
   markDuplicates(pages, 'canonical', 'duplicate-canonical', (value) => value);
   const summary: Record<StaticAuditStatus, number> = { PASS: 0, WARNING: 0, FAIL: 0, 'N/A': 0 };
   for (const page of pages) for (const check of page.checks) summary[check.status]++;

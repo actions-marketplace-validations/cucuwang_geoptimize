@@ -6,7 +6,6 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { join, extname } from 'node:path';
 import type {
   ParsedDocument,
-  JsonLdObject,
   Heading,
   Link,
   PageAnalysis,
@@ -20,15 +19,18 @@ import type {
   ScanOptions,
 } from './types.js';
 import { allRules } from './rules.js';
-export const SCORING_VERSION = 'readiness-v0.6.0-details-v1';
+import { withoutFencedCode } from './markdown-text.js';
+import { assertPublicUrl, BLOCKED_ADDRESS_MESSAGE, guardedFetch, isBlockedHostname, shouldDisableChromeSandbox } from './url-safety.js';
+import { extractJsonLd } from './json-ld.js';
+export const SCORING_VERSION = 'readiness-v0.6.2-details-v1';
 
 // ── Parsers ────────────────────────────────────────────────────────
 
 export function parseHtml(html: string, url: string): ParsedDocument {
-  const $ = cheerio.load(html);
+  const $ = cheerio.load(html, { sourceCodeLocationInfo: true });
 
   // Extract title
-  const documentTitle = $('title').first().text().trim();
+  const documentTitle = $('head > title').first().text().trim();
   const title = documentTitle || $('h1').first().text().trim() || url;
 
   // Extract headings
@@ -48,41 +50,17 @@ export function parseHtml(html: string, url: string): ParsedDocument {
     if (text.length > 20) paragraphs.push(text);
   });
 
-  // Extract JSON-LD
-  const jsonLd: JsonLdObject[] = [];
-  const jsonLdErrors: string[] = [];
-  const jsonLdScripts = $('script[type="application/ld+json"]');
-  jsonLdScripts.each((index, el) => {
-    try {
-      const parsed = JSON.parse($(el).html() || '');
-      const candidates = Array.isArray(parsed) ? parsed : [parsed];
-      for (const [candidateIndex, candidate] of candidates.entries()) {
-        if (candidate !== null) {
-          // Keep the v0.6 scoring input compatible. The audit contract records
-          // non-object values separately, but the score historically counted them.
-          jsonLd.push(candidate as JsonLdObject);
-        }
-        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-          continue;
-        } else {
-          const location = Array.isArray(parsed) ? ` item ${candidateIndex + 1}` : '';
-          jsonLdErrors.push(`JSON-LD block ${index + 1}${location}: expected an object`);
-        }
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown JSON parse error';
-      jsonLdErrors.push(`JSON-LD block ${index + 1}: ${message}`);
-    }
-  });
+  const jsonLd = extractJsonLd($);
 
   // Extract meta tags
   const metaTags: Record<string, string> = {};
   const metaTagValues: Record<string, string[]> = {};
   $('meta').each((_, el) => {
     const declaredName = $(el).attr('name') || '';
-    const name = declaredName || $(el).attr('property') || '';
+    // Meta names are case-insensitive; keep the first non-empty value per name.
+    const name = (declaredName || $(el).attr('property') || '').trim().toLowerCase();
     const content = $(el).attr('content') || '';
-    if (name && content) metaTags[name] = content;
+    if (name && content && !(name in metaTags)) metaTags[name] = content;
     if (declaredName && content) {
       const normalizedName = declaredName.trim().toLowerCase();
       const values = metaTagValues[normalizedName] ?? [];
@@ -122,9 +100,7 @@ export function parseHtml(html: string, url: string): ParsedDocument {
     html,
     headings,
     paragraphs,
-    jsonLd,
-    jsonLdBlockCount: jsonLdScripts.length,
-    jsonLdErrors,
+    ...jsonLd,
     metaTags,
     metaTagValues,
     links,
@@ -138,13 +114,14 @@ export function parseHtml(html: string, url: string): ParsedDocument {
 export function parseMarkdown(md: string, url: string): ParsedDocument {
   const { data: frontmatter, content } = matter(md);
 
-  const title = (frontmatter.title as string) || '';
+  const title = typeof frontmatter.title === 'string' ? frontmatter.title : '';
+  const visibleContent = withoutFencedCode(content);
 
   // Extract headings from markdown
   const headings: Heading[] = [];
   const headingRegex = /^(#{1,6})\s+(.+)$/gm;
   let match: RegExpExecArray | null;
-  while ((match = headingRegex.exec(content)) !== null) {
+  while ((match = headingRegex.exec(visibleContent)) !== null) {
     headings.push({
       level: match[1].length,
       text: match[2].trim(),
@@ -156,17 +133,10 @@ export function parseMarkdown(md: string, url: string): ParsedDocument {
 
   // Extract paragraphs (non-empty lines that aren't headings, lists, or code blocks)
   const paragraphs: string[] = [];
-  let inCodeBlock = false;
-  const lines = content.split('\n');
+  const lines = visibleContent.split('\n');
   let currentParagraph = '';
 
   for (const line of lines) {
-    if (line.trim().startsWith('```')) {
-      inCodeBlock = !inCodeBlock;
-      continue;
-    }
-    if (inCodeBlock) continue;
-
     const trimmed = line.trim();
     if (trimmed === '') {
       if (currentParagraph.length > 0) {
@@ -182,8 +152,7 @@ export function parseMarkdown(md: string, url: string): ParsedDocument {
   }
 
   // Raw text (strip markdown syntax roughly)
-  const rawText = content
-    .replace(/```[\s\S]*?```/g, '')
+  const rawText = visibleContent
     .replace(/`[^`]+`/g, '')
     .replace(/!\[.*?\]\(.*?\)/g, '')
     .replace(/\[([^\]]+)\]\(.*?\)/g, '$1')
@@ -193,7 +162,7 @@ export function parseMarkdown(md: string, url: string): ParsedDocument {
 
   const links: Link[] = [];
   const images = [];
-  for (const match of content.matchAll(/(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) {
+  for (const match of visibleContent.matchAll(/(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) {
     const [, imageMarker, text, href] = match;
     if (imageMarker) {
       images.push({ src: href, alt: text });
@@ -342,14 +311,9 @@ function validateUrl(raw: string): URL {
     throw new Error(`Unsupported scheme: ${u.protocol}. Only http and https are allowed.`);
   }
   if (isBlockedHostname(u.hostname)) {
-    throw new Error('Scanning private/loopback addresses is not allowed.');
+    throw new Error(BLOCKED_ADDRESS_MESSAGE);
   }
   return u;
-}
-
-function isBlockedHostname(hostname: string): boolean {
-  const blocked = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|::1$|localhost$)/i;
-  return blocked.test(hostname);
 }
 
 export interface RedirectHop {
@@ -386,7 +350,8 @@ async function fetchWithSafeRedirects(
   const redirects: RedirectHop[] = [];
 
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
-    const response = await fetch(currentUrl, { ...init, redirect: 'manual' });
+    await assertPublicUrl(currentUrl);
+    const response = await guardedFetch(currentUrl, { ...init, redirect: 'manual' });
     if (response.status < 300 || response.status >= 400) {
       return { response, finalUrl: currentUrl.toString(), redirects };
     }
@@ -438,10 +403,26 @@ async function fetchWithPuppeteer(url: string): Promise<{ html: string; rendered
     const browser = await puppeteer.default.launch({
       headless: true,
       executablePath: chromePath,
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+      // Keep Chrome's sandbox for untrusted pages. Chrome refuses to start as
+      // root with the sandbox, so only root (typical containers) or an
+      // explicit GEO_CHROME_NO_SANDBOX=1 opts out.
+      args: shouldDisableChromeSandbox() ? ['--no-sandbox', '--disable-setuid-sandbox'] : [],
     });
     try {
       const page = await browser.newPage();
+      // The browser follows redirects and loads subresources on its own, so
+      // every request it makes gets the same literal-address policy.
+      await page.setRequestInterception(true);
+      page.on('request', (request) => {
+        let blocked = true;
+        try {
+          const target = new URL(request.url());
+          if (target.protocol === 'http:' || target.protocol === 'https:') blocked = isBlockedHostname(target.hostname);
+          else blocked = !['data:', 'blob:', 'about:'].includes(target.protocol);
+        } catch { /* unparsable URL stays blocked */ }
+        if (blocked) void request.abort('blockedbyclient');
+        else void request.continue();
+      });
       await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
       const html = await page.content();
       return { html, rendered: true };
@@ -555,8 +536,9 @@ async function walkDir(dirPath: string, pages: PageAnalysis[], options: ScanOpti
         try {
           const analysis = await scanFile(fullPath, options);
           pages.push(analysis);
-        } catch {
-          // Skip files that can't be parsed
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`Failed to scan ${fullPath}: ${message}`, { cause: error });
         }
       }
     }

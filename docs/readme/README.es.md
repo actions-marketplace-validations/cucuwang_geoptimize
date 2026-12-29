@@ -4,7 +4,7 @@
 
 **Antes se llamaba aeoptimize.** Desde la versión `0.8.0`, el mismo proyecto continúa como `geoptimize`. Los usuarios existentes pueden consultar la [guía de migración](../migrating-from-aeoptimize.md).
 
-`geoptimize` es un linter determinista de preparación de contenido para sitios estáticos y documentación técnica. Comprueba la estructura del documento, las señales de fuentes para afirmaciones cuantitativas, los datos estructurados, los controles de indexación, la calidad de los metadata y el texto repetitivo. Se ejecuta en local, CI o pre-commit.
+`geoptimize` es un linter de calidad de contenido que se ejecuta en CI o pre-commit para detectar regresiones en documentación y sitios estáticos antes de publicarlos. Sus reglas deterministas comprueban la estructura del documento, las señales de fuentes para afirmaciones cuantitativas, la calidad de los metadatos, la estructura de JSON-LD, los controles de indexación como noindex y canonical, y el texto repetitivo. Los equipos de documentación y desarrollo frontend pueden revisar los problemas en las PR, auditar el HTML generado y elegir un umbral de bloqueo tras validar la referencia del proyecto; GEO y la búsqueda con IA son usos secundarios.
 
 ## Instalación e inicio rápido
 
@@ -54,7 +54,7 @@ Los datos se guardan en `data/seo/queries.json`, `observations.json` y `experime
 La GitHub Action es informativa de forma predeterminada. Después de aceptar una línea base, el equipo puede configurar una puntuación mínima para bloquear regresiones.
 
 ```yaml
-- uses: cucuwang/geoptimize@v0.11.0
+- uses: cucuwang/geoptimize@v0.13.0
   with:
     path: dist
 ```

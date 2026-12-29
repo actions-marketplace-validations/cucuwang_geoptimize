@@ -4,6 +4,11 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseHtml, parseMarkdown, scanDocument, scanFile, scanDirectory, scan, scanUrl } from '../scanner.js';
 
+// Keep URL tests offline: every hostname resolves to one fixed public address.
+vi.mock('node:dns/promises', () => ({
+  lookup: async (host: string) => [{ address: host.endsWith('.private.test') ? '10.0.0.5' : '93.184.215.14', family: 4 }],
+}));
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(__dirname, 'fixtures');
 
@@ -23,6 +28,45 @@ describe('parseHtml', () => {
     expect(doc.jsonLd.length).toBe(2);
     expect(doc.metaTags['description']).toContain('content readiness');
     expect(doc.metaTags['author']).toBe('Fixture Author');
+  });
+
+  it('extracts canonical links, repeated named metadata, and image attributes', () => {
+    const doc = parseHtml(`
+      <html>
+        <head>
+          <link rel="canonical" href="https://example.com/first">
+          <link rel="alternate canonical" href="https://example.com/second">
+          <meta name="robots" content="index">
+          <meta name="ROBOTS" content="follow">
+        </head>
+        <body>
+          <img src="hero.jpg" alt="A mountain" width="640" height="360" loading="lazy">
+          <img src="logo.svg">
+        </body>
+      </html>
+    `, 'https://example.com');
+
+    expect(doc.canonicalLinks).toEqual([
+      'https://example.com/first',
+      'https://example.com/second',
+    ]);
+    expect(doc.metaTagValues['robots']).toEqual(['index', 'follow']);
+    expect(doc.images).toEqual([
+      {
+        src: 'hero.jpg',
+        alt: 'A mountain',
+        width: '640',
+        height: '360',
+        loading: 'lazy',
+      },
+      {
+        src: 'logo.svg',
+        alt: undefined,
+        width: undefined,
+        height: undefined,
+        loading: undefined,
+      },
+    ]);
   });
 
   it('handles minimal HTML without crashing', () => {
@@ -152,6 +196,45 @@ describe('scanUrl', () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(scanUrl('https://example.com/')).rejects.toThrow('Scanning private/loopback addresses is not allowed.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    'http://[::1]:3000/',
+    'http://localhost./',
+    'http://0.0.0.0/',
+    'http://[::ffff:127.0.0.1]/',
+    'http://[fe80::1]/',
+  ])('rejects redirects to %s before requesting it', async (location) => {
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      if (input.toString() === 'https://example.com/') {
+        return new Response(null, { status: 302, headers: { location } });
+      }
+      throw new Error(`Unexpected fetch: ${input.toString()}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(scanUrl('https://example.com/')).rejects.toThrow('Scanning private/loopback addresses is not allowed.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['http://[::1]/', 'http://localhost./', 'http://0.0.0.0/'])('rejects %s as the initial target without fetching', async (target) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(scanUrl(target)).rejects.toThrow('Scanning private/loopback addresses is not allowed.');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects a redirect whose hostname resolves to a private address', async () => {
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      if (input.toString() === 'https://example.com/') {
+        return new Response(null, { status: 301, headers: { location: 'https://metadata.private.test/latest' } });
+      }
+      throw new Error(`Unexpected fetch: ${input.toString()}`);
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(scanUrl('https://example.com/')).rejects.toThrow('Scanning private/loopback addresses is not allowed.');

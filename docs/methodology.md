@@ -26,16 +26,69 @@ The total remains 0–100 for backward-compatible CI output. Compare scores only
 | `self-contained-statements` | 8 | C | Paragraphs beginning with selected pronouns or transition words. Context can make these starts correct. |
 | `data-stats-presence` | 7 | B/C | Quantitative claims are not rewarded for existing. Claims without a detectable source signal are flagged. |
 | `clear-definitions` | 5 | C | Simple definition-language patterns. This cannot judge factual accuracy. |
-| `attribution` | 5 | C | Author, date, and source signals. These fields are not applicable to every page type. |
+| `attribution` | 5 | C | Author, date, and source signals from HTML meta, JSON-LD, or Markdown frontmatter. These fields are not applicable to every page type. |
 | `json-ld-presence` | 8 | B | Presence of JSON-LD. Absence is informational and receives no penalty because structured data is optional. |
 | `json-ld-completeness` | 12 | B | Universal `@context` and `@type` structure plus article-specific review hints. Feature-specific validation remains manual. |
 | `ai-relevant-schema-types` | 0 | D | Schema type count has no score impact. More types are not inherently better. |
 | `llms-txt-presence` | 0 | D | Presence of the llms.txt proposal; no score impact. |
-| `robots-txt-ai-config` | 8 | A/B | Page-level `noindex`. Site robots rules, CDN controls, and crawler identities require separate verification. |
+| `robots-txt-ai-config` | 8 | A/B | Page-level `noindex` or `none` in any `robots` or `googlebot` meta element. Site robots rules, CDN controls, and crawler identities require separate verification. |
 | `meta-description-quality` | 7 | B/C | Missing, generic, or keyword-list descriptions. There is no fixed 50–160 character rule. |
 | `content-boilerplate-ratio` | 5 | C | Ratio of extracted paragraph text to total text. Templates and non-article pages can be false positives. |
 | `keyword-stuffing-detection` | 5 | C | Vocabulary diversity plus repeated terms across adjacent sentences. Language and domain terminology affect results. |
 | `content-uniqueness-signals` | 5 | C | Presence of selected original-data language or code examples. Absence is not proof of low quality. |
+
+### JSON-LD structural diagnostics
+
+`scan`, `audit` and `audit-build` share JSON-LD syntax and structure checks.
+They report malformed JSON, non-object roots or graph entries, missing entity
+`@context`/`@type`, invalid contexts and invalid type values. A context can be a
+non-empty string, an object, or a non-empty array of contexts. A type can be a
+non-empty string or non-empty array of strings. Graph entities inherit context;
+graph envelopes need no entity type, and nested property objects such as `author`
+are not independently required to declare context or type. Severity in `scan`
+and `audit`: malformed JSON and missing `@context`/`@type` (including empty
+strings and `null`, which count as missing) are warnings; non-object roots or
+graph entries and context or type values of the wrong kind are critical. In
+`audit-build`, malformed JSON and invalid roots fail the check and the other
+structural diagnostics are warnings. No contexts are fetched
+and no schema vocabulary or feature-specific property rules are inferred.
+
+Diagnostics identify the source page and one-based script start line. Audit
+evidence also identifies the block number and object/graph path. Missing JSON-LD
+remains optional. These are Class B implementation checks. The existing
+`json-ld-completeness` field-presence points are unchanged and these diagnostics
+did not change the scoring version; new syntax and field-type diagnostics add
+findings without additional point deductions.
+
+### Scoring version `readiness-v0.6.2-details-v1`
+
+Rule weights and classes are unchanged. Version 0.6.2 corrects how four rules
+read the page, so scores can change for the same content:
+
+- Meta element names are matched case-insensitively, and the first non-empty
+  value of a repeated name is used. `<meta name="Description">` now counts as a
+  description. `robots-txt-ai-config` reads every `robots` and `googlebot`
+  value, so `<meta name="ROBOTS" content="noindex">`, a later duplicate, or a
+  googlebot-only `noindex` or `none` is no longer missed. Parameter values such as
+  `max-image-preview: none` are not read as `none`.
+- `keyword-stuffing-detection` compares whole words: punctuation is stripped and
+  common function words (`to`, `in`, `is`, `of` and others) are ignored, so `in`
+  no longer matches "into" or "index" in adjacent sentences.
+- `attribution` accepts Markdown frontmatter `author`/`authors` and
+  `date`/`published`/`publishDate`/`datePublished`/`pubDate`.
+- `list-usage` recognizes `<ul>` and `<ol>` with attributes or in upper case,
+  and for Markdown ignores list markers in frontmatter and fenced code.
+
+Reports from `readiness-v0.6.1-details-v1` remain readable but are not
+comparable with this version.
+
+`scan --fail-under <score>` gates the deterministic overall score (the directory
+average), with exit 1 strictly below the threshold and exit 0 at or above it.
+Completed ungated scans remain advisory. `audit` remains advisory;
+`audit-build --fail-on-error` exits 1 for malformed JSON or invalid root shapes,
+independently of the readiness score. Missing context or type and other new
+structural diagnostics are `WARNING` and do not trigger that exit. The existing `jsonld-syntax` build-audit check ID is retained
+and now covers the shared structure checks as well as syntax.
 
 ## Explicit exclusions
 
@@ -54,6 +107,40 @@ Generated output is a candidate for review, not deployment-ready truth.
 - Candidate JSON-LD must agree with visible content and the applicable feature documentation.
 - `llms.txt` and `llms-full.txt` are experimental adapters.
 - Crawler suggestions distinguish search, user-initiated browsing, and model-training controls. Allowing a bot does not guarantee crawling, indexing, or citation.
+
+### JSON-LD review checklist
+
+[`generateJsonLd`](../src/core/generator.ts) returns at most one `Article` and
+one `BreadcrumbList`. It does not emit `FAQPage`. Question headings are not a
+source for that type. When any candidates exist, the `generate` command and the
+Vite and Next.js plugins write them to `_geo/generated-schemas.json` and leave
+page HTML unchanged. Publishing a candidate is optional, and writing that file
+does not change the readiness score.
+
+Check every value against content visible on that page and against the current
+requirements of the target search feature. The
+[Rich Results Test](https://search.google.com/test/rich-results) and the
+[Schema Markup Validator](https://validator.schema.org/) are optional external
+checks. Valid markup does not mean a search feature will be displayed.
+
+An `Article` is emitted only when no JSON-LD `@type` is `Article`,
+`TechArticle`, or `BlogPosting`, the HTML contains an `<article>` element,
+`author` meta is non-empty, `article:published_time` or else `date` meta is
+non-empty, and the document has at least two headings and three paragraphs.
+Fields: `@context` `https://schema.org`, `@type` `Article`, `name` from the
+document title, `description` from description meta or else the first 160
+characters of the first paragraph, `author` as a `Person` named by the author
+meta, and `datePublished` from `article:published_time` or else `date`.
+
+A `BreadcrumbList` is emitted only when no JSON-LD `@type` is `BreadcrumbList`
+and at least two links have non-empty text and a root-relative `href`. Up to
+the first five matches are used. Those links may be site navigation rather than
+the page's breadcrumb trail. Fields: `@context` `https://schema.org`, `@type`
+`BreadcrumbList`, and `itemListElement` entries of type `ListItem` with a
+1-based `position`, `name` from the link text, and `item` set to the `href`.
+
+Publish a candidate only when its fields match the visible page and the target
+feature's documentation. Omitting it is a valid result.
 
 ## Validation policy
 
@@ -85,6 +172,8 @@ The `audit-site` contract uses a same-origin, sequential queue with an explicit 
 
 The crawler uses response HTML without browser rendering. A Sitemap-only URL with no internal inlink is reported as an orphan candidate because JavaScript navigation, pages beyond the configured limit, and other discovery sources may still link to it. Broken-link findings require an observed failed response; queued but unfetched links remain warnings.
 
+Same-origin HTML links whose resolved pathname is exactly `/cdn-cgi/l/email-protection` are skipped before page discovery and internal-target counting, including links with fragments or query strings. Cloudflare uses this endpoint for browser-decoded email addresses. When links are skipped, the existing JSON `limitations` array records their total occurrence count across crawled HTML pages, before URL deduplication. These endpoint URLs are excluded from orphan candidates; sitemap entries still undergo the usual HTTP requests and sitemap checks. Other `/cdn-cgi/` paths remain subject to the usual crawl rules.
+
 robots.txt matching covers applicable user-agent groups, `Allow`, `Disallow`, `*` wildcards, and `$` endings. Unusual policies need manual review. An unavailable robots.txt response that is not an ordinary 404 causes conservative skipping of subsequent matching URLs.
 
 ## Primary sources
@@ -98,7 +187,7 @@ robots.txt matching covers applicable user-agent groups, `Allow`, `Disallow`, `*
 
 Last reviewed: 2026-08-22.
 
-## Site metric evidence version 1.0
+## Site metric evidence version 1.1
 
 `audit-site` adds optional `metricEvidenceVersion` and complete `findings` fields to
 its 1.0 report, plus complete numeric counts alongside existing capped URL samples.
@@ -106,6 +195,30 @@ Existing fields and readiness scoring remain unchanged. Consumers that assert an
 exact top-level key set must accept these additive fields. The `metrics` command
 accepts older 1.0 reports, but missing counts stay null and unversioned evidence
 cannot produce comparison deltas.
+
+Evidence version 1.1 groups pages by a single same-origin canonical whose target
+was crawled and returned HTTP 200 HTML directly, with no redirects. The declared
+target URL must match the final URL, and the target must be indexable according to
+its meta robots and X-Robots-Tag directives and have exactly one self-referencing
+canonical. These verified consolidations do not create
+non-self or shared-canonical findings. Duplicate titles and sitemap omissions use
+the canonical target URL; missing, failed, external, malformed, noindex, redirected,
+or non-self-canonical targets retain the usual findings, including canonical chains
+and cycles. Noindex targets are excluded from sitemap inclusion requirements. A
+verified canonical target omitted from the sitemap still creates an
+omission, counted once per target.
+
+Shared titles among different language pages are accepted when every pair has
+reciprocal HTML hreflang links matching the other page's declared HTML language.
+One-way links, equal language declarations, and incomplete groups retain duplicate
+title warnings. Directory audits apply the same language check when a deployed
+base URL establishes the file URLs. For hreflang comparison only, a trailing
+`index.html` or `index.htm` is equivalent to the directory URL ending in `/`.
+Hosting rewrites are not inferred; other checks retain their existing URL handling
+and evidence.
+
+The metrics reader accepts evidence versions 1.0 and 1.1. Comparisons across these
+versions withhold deltas and finding differences because their semantics differ.
 
 Metric units distinguish pages, target URLs, canonical entries, and duplicate groups.
 Canonical review observations and orphan candidates are contextual findings, not

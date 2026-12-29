@@ -94,10 +94,17 @@ describe('v0.6 public rule fixture corpus', () => {
 
   for (const rule of scoredRules) {
     describe(rule.id, () => {
-      for (const kind of fixtureKinds) {
+      const fixtureSet = ruleFixtureCorpus[rule.id];
+      const cases = [
+        ...fixtureKinds.map(kind => ({ ...fixtureSet[kind], kind })),
+        ...(fixtureSet.additional ?? []),
+      ];
+      for (const [index, fixture] of cases.entries()) {
+        const kind = `${fixture.kind} ${index + 1}`;
         it(`${kind} fixture matches the versioned expectation`, () => {
-          const fixture = ruleFixtureCorpus[rule.id][kind];
-          const result = rule.evaluate(makeDocument(fixture.document));
+          const result = rule.evaluate(fixture.sourceHtml
+            ? parseHtml(fixture.sourceHtml, 'fixture://source.html')
+            : makeDocument(fixture.document));
 
           expect(fixture.purpose.length).toBeGreaterThan(20);
           expect(result.maxScore).toBe(rule.weight);
@@ -109,8 +116,7 @@ describe('v0.6 public rule fixture corpus', () => {
         });
 
         it(`${kind} fixture survives the HTML parser boundary`, () => {
-          const fixture = ruleFixtureCorpus[rule.id][kind];
-          const parsedDocument = parseHtml(renderFixtureHtml(fixture.document), 'fixture://v0.6-rule-corpus.html');
+          const parsedDocument = parseHtml(fixture.sourceHtml ?? renderFixtureHtml(fixture.document), 'fixture://v0.6-rule-corpus.html');
           const result = rule.evaluate(parsedDocument);
 
           expect(result.maxScore).toBe(rule.weight);
@@ -197,7 +203,7 @@ describe('v0.6 JSON automation contract', () => {
       'npm run release:check && bash scripts/verify-publish-source.sh',
     );
     expect(releaseGuide).toContain('## Rollback');
-    expect(releaseGuide).toContain('npm dist-tag add geoptimize@0.10.0 latest');
+    expect(releaseGuide).toContain('npm dist-tag add geoptimize@0.12.0 latest');
     expect(releaseGuide).toContain('<verified-package-sha256>');
     expect(candidateVerifier).toContain('index("README.md")');
     expect(candidateVerifier).toContain('tar -xOf "$PACKAGE_TARBALL" package/README.md');
@@ -210,15 +216,15 @@ describe('v0.6 JSON automation contract', () => {
 
   it('keeps public release notes separate from the maintainer runbook', async () => {
     const workflow = await readFile(join(repositoryRoot, '.github/workflows/release.yml'), 'utf8');
-    const releaseNotes = await readFile(join(repositoryRoot, 'docs/release-notes-v0.11.md'), 'utf8');
-    const runbook = await readFile(join(repositoryRoot, 'docs/release-v0.11.md'), 'utf8');
+    const releaseNotes = await readFile(join(repositoryRoot, 'docs/release-notes-v0.13.md'), 'utf8');
+    const runbook = await readFile(join(repositoryRoot, 'docs/release-v0.13.md'), 'utf8');
 
-    expect(workflow).toContain('--notes-file docs/release-notes-v0.11.md');
-    expect(workflow).not.toContain('--notes-file docs/release-v0.11.md');
-    expect(releaseNotes).toContain('# geoptimize 0.11.0');
+    expect(workflow).toContain('--notes-file docs/release-notes-v0.13.md');
+    expect(workflow).not.toContain('--notes-file docs/release-v0.13.md');
+    expect(releaseNotes).toContain('# geoptimize 0.13.0');
     expect(releaseNotes).not.toContain('repository preparation');
     expect(runbook).toContain('## Publication verification');
-    expect(runbook).toContain('v0.11.0');
+    expect(runbook).toContain('v0.13.0');
     expect(runbook).toContain('scripts/verify-release-public.sh');
   });
 });

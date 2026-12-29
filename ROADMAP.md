@@ -47,3 +47,22 @@ HTML report. Explicit commands and the existing scoring and JSON contracts remai
 available. The release also updates supported dependencies and adds bounded npm
 visibility polling to the existing publication verifier. See the
 [v0.11 release runbook](docs/release-v0.11.md).
+
+## v0.12 Readiness and audit evidence corrections
+
+Version 0.12.0 fixes readiness scoring for JSON-LD graphs, CJK text, SVG titles,
+and Chinese term definitions. Site audits handle verified canonical consolidation
+and reciprocal hreflang pages more accurately. Scoring advances to
+`readiness-v0.6.1-details-v1`, and metric evidence advances to `1.1`. Older detailed
+reports remain readable; previous scoring baselines are non-comparable, and
+cross-version metric evidence produces no deltas. See the
+[v0.12 release runbook](docs/release-v0.12.md).
+
+## v0.13 URL safety and readiness corrections
+
+Version 0.13.0 rejects non-public addresses in URL scans, checks every redirect hop,
+and pins the checked address at connection time to block DNS rebinding. Four readiness
+rules read meta names, Markdown frontmatter, lists and repeated words more accurately.
+Scoring advances to `readiness-v0.6.2-details-v1`; older detailed reports remain
+readable, and comparisons across scoring versions report no deltas. See the
+[v0.13 release runbook](docs/release-v0.13.md).

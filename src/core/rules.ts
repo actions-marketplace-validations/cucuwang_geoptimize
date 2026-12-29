@@ -1,4 +1,5 @@
 import type { ScoringRule, ParsedDocument, RuleResult, Issue, Suggestion } from './types.js';
+import { markdownProse } from './markdown-text.js';
 
 // ── Structure Rules (25 pts) ───────────────────────────────────────
 
@@ -129,8 +130,11 @@ const listUsage: ScoringRule = {
   evaluate(doc: ParsedDocument): RuleResult {
     const suggestions: Suggestion[] = [];
 
-    // Check for list-like patterns in raw text
-    const hasLists = /(?:<[ou]l>|^[-*]\s|^\d+\.\s)/m.test(doc.html || doc.markdown || '');
+    // HTML: any <ul>/<ol>, including attributes and upper case. Markdown: list
+    // markers outside frontmatter and fenced code.
+    const hasLists = doc.html !== undefined
+      ? /<(?:ul|ol)\b/i.test(doc.html)
+      : /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\S/m.test(markdownProse(doc.markdown ?? ''));
     const wordCount = doc.rawText.split(/\s+/).length;
 
     let score = 7;
@@ -231,6 +235,23 @@ const dataStatsPresence: ScoringRule = {
   },
 };
 
+// Class C heuristic: bounded term subjects reduce ordinary Chinese copula matches.
+// Reuse the repetition rule's CJK sentence boundaries and decimal protection.
+function countChineseDefinitions(text: string): number {
+  return text.split(/(?<!\d)\.|\.(?!\d)|[!?。！？\n]+/).filter((part) => {
+    const sentence = part.trim();
+    if (sentence.length > 160 || /(?:是否|但是|於是|于是|還是|还是|就是)/.test(sentence)) return false;
+    const match = sentence.match(/^(?:所謂|所谓)\s*([\p{Script=Han}A-Za-z0-9 _/+.-]{2,24}?)[，,]\s*(.{4,})$/u)
+      ?? sentence.match(/^([\p{Script=Han}A-Za-z0-9 _/+.-]{2,24}?)\s*(?:定義為|定义为|意指|稱為|称为|是|指(?!定|令|示|出|導|导|向|標|标))\s*(.{4,})$/u);
+    if (!match) return false;
+    const subject = match[1].trim();
+    if (/^(?:這|这|那|它|他|她|我|你|您|此|其|目前|現在|现在|當前|当前|今天|當時|当时|本次)/.test(subject)) return false;
+    if (/[的地得是，,]/.test(subject)) return false;
+    // ASCII terms must look like an abbreviation or named technical term.
+    return /\p{Script=Han}/u.test(subject) || /[A-Z0-9]/.test(subject);
+  }).length;
+}
+
 const clearDefinitions: ScoringRule = {
   id: 'clear-definitions',
   dimension: 'citability',
@@ -241,12 +262,18 @@ const clearDefinitions: ScoringRule = {
     // Look for "X is Y" patterns, definition lists
     const definitionPatterns = /\b\w+\s+(?:is|are|refers to|means|defines?|defined as)\s+/gi;
     const matches = doc.rawText.match(definitionPatterns) || [];
+    // Paragraph boundaries preserve definitions following a heading in extracted text.
+    const chineseCount = Math.max(
+      countChineseDefinitions(doc.rawText),
+      doc.paragraphs.reduce((count, paragraph) => count + countChineseDefinitions(paragraph), 0),
+    );
+    const definitionCount = matches.length + chineseCount;
 
     const hasDlElements = /<dl/i.test(doc.html || '');
 
     let score = 0;
-    if (matches.length >= 3 || hasDlElements) score = 5;
-    else if (matches.length >= 1) score = 3;
+    if (definitionCount >= 3 || hasDlElements) score = 5;
+    else if (definitionCount >= 1) score = 3;
     else {
       score = 1;
       suggestions.push({
@@ -271,12 +298,15 @@ const attribution: ScoringRule = {
 
     let score = 0;
 
-    // Check for author metadata
-    const hasAuthor = doc.metaTags['author'] || doc.metaTags['article:author'] || doc.jsonLd.some((ld) => ld.author);
+    // Check for author metadata (HTML meta, JSON-LD, or Markdown frontmatter)
+    const frontmatter = doc.frontmatter ?? {};
+    const hasAuthor = doc.metaTags['author'] || doc.metaTags['article:author'] || doc.jsonLd.some((ld) => ld.author)
+      || ['author', 'authors'].some((key) => hasFrontmatterValue(frontmatter[key]));
     if (hasAuthor) score += 2;
 
     // Check for date
-    const hasDate = doc.metaTags['article:published_time'] || doc.metaTags['date'] || doc.jsonLd.some((ld) => ld.datePublished);
+    const hasDate = doc.metaTags['article:published_time'] || doc.metaTags['date'] || doc.jsonLd.some((ld) => ld.datePublished)
+      || ['date', 'published', 'publishDate', 'datePublished', 'pubDate'].some((key) => hasFrontmatterValue(frontmatter[key]));
     if (hasDate) score += 2;
 
     // Check for source citations in content
@@ -305,13 +335,20 @@ const jsonLdPresence: ScoringRule = {
   evaluate(doc: ParsedDocument): RuleResult {
     const issues: Issue[] = [];
 
-    if (doc.jsonLd.length === 0) {
+    const errors = doc.jsonLdErrors ?? [];
+    const blockCount = doc.jsonLdBlockCount ?? doc.jsonLd.length;
+    if (errors.length > 0) {
+      issues.push({
+        dimension: 'schema',
+        severity: 'warning',
+        message: `JSON-LD could not be parsed: ${errors.join('; ')}. This warning does not change the readiness score; fix the block and run audit-build to check structured data syntax.`,
+      });
+    } else if (blockCount === 0) {
       issues.push({
         dimension: 'schema',
         severity: 'info',
         message: 'No JSON-LD structured data found. Add a supported type only when it matches visible content and serves a defined search feature.',
       });
-      return { score: 8, maxScore: 8, issues, suggestions: [] };
     }
 
     return { score: 8, maxScore: 8, issues, suggestions: [] };
@@ -323,7 +360,13 @@ const jsonLdCompleteness: ScoringRule = {
   dimension: 'schema',
   weight: 12,
   evaluate(doc: ParsedDocument): RuleResult {
-    const issues: Issue[] = [];
+    const issues: Issue[] = (doc.jsonLdDiagnostics ?? []).map(diagnostic => ({
+      dimension: 'schema',
+      severity: diagnostic.severity,
+      message: diagnostic.message,
+      line: diagnostic.line,
+      selector: 'script',
+    }));
     const suggestions: Suggestion[] = [];
 
     if (doc.jsonLd.length === 0) {
@@ -342,18 +385,24 @@ const jsonLdCompleteness: ScoringRule = {
         totalScore += 12;
       } else {
         totalScore += Math.max(0, 12 - missing.length * 6);
-        issues.push({
-          dimension: 'schema',
-          severity: 'warning',
-          message: `JSON-LD (${ld['@type'] || 'unknown'}) missing fields: ${missing.join(', ')}`,
-        });
+        if (!doc.jsonLdDiagnostics) {
+          issues.push({
+            dimension: 'schema',
+            severity: 'warning',
+            message: `JSON-LD (${ld['@type'] || 'unknown'}) missing fields: ${missing.join(', ')}`,
+          });
+        }
       }
     }
 
     const score = Math.round(totalScore / checked);
 
     // Check for author/datePublished on Article types
-    const articles = doc.jsonLd.filter((ld) => /article/i.test(ld['@type'] || ''));
+    const articles = doc.jsonLd.filter((ld) => {
+      const type: unknown = ld['@type'];
+      return typeof type === 'string' ? /article/i.test(type)
+        : Array.isArray(type) && type.some(item => typeof item === 'string' && /article/i.test(item));
+    });
     for (const article of articles) {
       if (!article.author) {
         suggestions.push({
@@ -416,8 +465,14 @@ const robotsTxtAiConfig: ScoringRule = {
     const suggestions: Suggestion[] = [];
 
     // This rule checks meta robots and hints; actual robots.txt checking is done at directory/URL level
-    const robotsMeta = doc.metaTags['robots'] || '';
-    const hasNoindex = /noindex/i.test(robotsMeta);
+    // Every robots and googlebot meta value counts, in any case. Parameter values
+    // such as `max-image-preview: none` are bound first so only a standalone
+    // `noindex` or `none` directive matches, as in audit.
+    const robotsValues = ['robots', 'googlebot'].flatMap((name) => doc.metaTagValues?.[name]
+      ?? (doc.metaTags[name] ? [doc.metaTags[name]] : []));
+    const robotsMeta = robotsValues.join(', ')
+      .replace(/\b(max-snippet|max-image-preview|max-video-preview|unavailable_after):\s+/gi, '$1:');
+    const hasNoindex = /(?:^|[,\s])(?:noindex|none)(?:$|[,\s])/i.test(robotsMeta);
 
     if (hasNoindex) {
       return {
@@ -464,9 +519,10 @@ const metaDescriptionQuality: ScoringRule = {
     }
 
     const words = desc.trim().split(/\s+/).filter(Boolean);
-    const looksGeneric = words.length < 3 || /^(home|welcome|official site|website)$/i.test(desc.trim());
-    const commaCount = (desc.match(/,/g) || []).length;
-    const looksLikeKeywordList = commaCount >= 4 && !/[.!?]/.test(desc);
+    const cjkLength = (desc.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) || []).length;
+    const looksGeneric = (words.length < 3 && cjkLength < 10) || /^(home|welcome|official site|website)$/i.test(desc.trim());
+    const commaCount = (desc.match(/[,，、]/g) || []).length;
+    const looksLikeKeywordList = commaCount >= 4 && !/[.!?。！？]/.test(desc);
 
     if (looksGeneric) {
       suggestions.push({
@@ -531,6 +587,22 @@ const contentBoilerplateRatio: ScoringRule = {
   },
 };
 
+// Lower-cased whitespace-separated words with surrounding punctuation removed,
+// so "widgets." and "widgets" count as one word.
+function tokenizeWords(text: string): string[] {
+  return text.toLowerCase().split(/\s+/)
+    .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
+    .filter(Boolean);
+}
+
+function hasFrontmatterValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return value.some(hasFrontmatterValue);
+  if (value instanceof Date) return !Number.isNaN(value.getTime());
+  return typeof value === 'object' ? Object.keys(value).length > 0 : true;
+}
+
 const keywordStuffingDetection: ScoringRule = {
   id: 'keyword-stuffing-detection',
   dimension: 'contentDensity',
@@ -539,12 +611,16 @@ const keywordStuffingDetection: ScoringRule = {
     const issues: Issue[] = [];
     const suggestions: Suggestion[] = [];
 
-    const words = doc.rawText.toLowerCase().split(/\s+/).filter((w) => w.length > 1);
+    const words = tokenizeWords(doc.rawText).filter((w) => w.length > 1);
     if (words.length < 50) {
       return { score: 5, maxScore: 5, issues, suggestions };
     }
 
-    const stopWords = new Set(['the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our', 'out', 'has', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'way', 'who', 'did', 'get', 'let', 'say', 'she', 'too', 'use', 'that', 'this', 'with', 'from', 'have', 'been', 'they', 'their', 'will', 'would', 'could', 'should', 'about', 'which', 'when', 'what', 'there', 'where', 'your', 'more', 'some', 'than', 'them', 'into', 'other', 'also', 'just', 'only', 'very', 'does', 'each']);
+    const stopWords = new Set([
+      'to', 'in', 'is', 'of', 'on', 'at', 'by', 'an', 'as', 'be', 'or', 'it', 'if', 'we', 'do', 'no', 'so', 'up', 'us', 'my', 'me', 'he',
+      'were', 'being', 'these', 'those', 'then', 'such', 'here', 'because', 'while', 'after', 'before', 'over', 'under', 'between',
+      'through', 'both', 'any', 'most', 'many', 'much', 'own', 'same', 'him', 'off', 'per', 'via',
+      'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our', 'out', 'has', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'way', 'who', 'did', 'get', 'let', 'say', 'she', 'too', 'use', 'that', 'this', 'with', 'from', 'have', 'been', 'they', 'their', 'will', 'would', 'could', 'should', 'about', 'which', 'when', 'what', 'there', 'where', 'your', 'more', 'some', 'than', 'them', 'into', 'other', 'also', 'just', 'only', 'very', 'does', 'each']);
     const contentWords = words.filter((w) => !stopWords.has(w));
     if (contentWords.length < 20) {
       return { score: 5, maxScore: 5, issues, suggestions };
@@ -555,19 +631,21 @@ const keywordStuffingDetection: ScoringRule = {
     const diversity = uniqueWords / contentWords.length; // 0-1, higher = more diverse
 
     // Signal 2: Consecutive repetition — same word appearing in adjacent sentences
-    const sentences = doc.rawText.split(/[.!?]+/).filter((s) => s.trim().length > 10);
+    const sentences = doc.rawText.split(/(?<!\d)\.|\.(?!\d)|[!?。！？]+/).filter((s) => s.trim().length > 10);
     let consecutiveHits = 0;
     if (sentences.length >= 2) {
       const freq = new Map<string, number>();
       for (const word of contentWords) freq.set(word, (freq.get(word) || 0) + 1);
       // Find top 3 most frequent content words
       const topWords = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([w]) => w);
+      const sentenceWords = sentences.map((sentence) => new Set(tokenizeWords(sentence)));
 
       for (const word of topWords) {
         let streak = 0;
         for (let i = 1; i < sentences.length; i++) {
-          const prevHas = sentences[i - 1].toLowerCase().includes(word);
-          const currHas = sentences[i].toLowerCase().includes(word);
+          // Whole-word match: `in` must not match "into" or "index".
+          const prevHas = sentenceWords[i - 1].has(word);
+          const currHas = sentenceWords[i].has(word);
           if (prevHas && currHas) streak++;
         }
         // If word appears in >60% of consecutive sentence pairs, it's stuffed

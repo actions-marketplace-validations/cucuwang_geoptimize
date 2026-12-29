@@ -1,7 +1,7 @@
 {
   "name": "geoptimize",
-  "version": "0.11.0",
-  "description": "Deterministic content-readiness lint for static websites and documentation",
+  "version": "0.13.0",
+  "description": "Deterministic content quality lint for CI and pre-commit in documentation and static sites",
   "type": "module",
   "main": "./dist/core/index.js",
   "bin": {
@@ -48,7 +48,11 @@
     "docs/interactive-cli.md",
     "scripts/verify-release-public.sh",
     "docs/release-v0.11.md",
-    "docs/release-notes-v0.11.md"
+    "docs/release-notes-v0.11.md",
+    "docs/release-v0.12.md",
+    "docs/release-notes-v0.12.md",
+    "docs/release-v0.13.md",
+    "docs/release-notes-v0.13.md"
   ],
   "scripts": {
     "build": "tsc",
@@ -70,7 +74,12 @@
     "generative-engine-optimization",
     "claude-code-skill",
     "vite-plugin",
-    "nextjs-plugin"
+    "nextjs-plugin",
+    "content-lint",
+    "docs",
+    "documentation",
+    "ci",
+    "static-site"
   ],
   "homepage": "https://github.com/cucuwang/geoptimize",
   "repository": {
@@ -86,15 +95,20 @@
   },
   "dependencies": {
     "chalk": "^6.0.0",
-    "puppeteer-core": "^25.10.0",
     "cheerio": "^1.2.0",
     "commander": "^15.0.0",
-    "gray-matter": "^4.0.3"
+    "gray-matter": "^4.0.3",
+    "puppeteer-core": "^25.10.0",
+    "undici": "^7.30.5"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "fast-check": "4.10.0",
-    "typescript": "^5.4.0",
+    "fast-check": "4.10.2",
+    "typescript": "^7.0.2",
     "vitest": "^5.0.0"
+  },
+  "overrides": {
+    "parse5": "^8.1.1",
+    "css-what": "^8.1.0"
   }
 }
